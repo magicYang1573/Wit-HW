@@ -1,3 +1,4 @@
+import shutil
 import json
 import os
 import sys
@@ -17,7 +18,8 @@ class Init_Input_Simulator():
         self.sim_run_dir_buggy = os.path.join(parent_dir, 'sim-tmp/' + self.case_name + '/verilator-tmp-buggy')
 
         self.data_dir = os.path.join(data_dir, self.case_name + '/sim')
-        os.system(f'rm -rf {self.data_dir}')
+        if os.path.isdir(self.data_dir):
+            shutil.rmtree(self.data_dir)
         os.makedirs(self.data_dir, exist_ok=True)
 
         self.correct_output_path = ''
@@ -59,17 +61,17 @@ class Init_Input_Simulator():
         print('Compiling correct design...')
         gen_basic_sim_env(self.sim_run_dir_correct, [self.correct_design_path] + self.include_files, self.testbench_path, input_file)
         
-        verilator_compile_success = comp_with_verilator(self.sim_run_dir_correct, [], verilator_run_conf)
-        assert(verilator_compile_success==True)
+        if not comp_with_verilator(self.sim_run_dir_correct, [], verilator_run_conf):
+            raise RuntimeError(f"Verilator compile failed in {self.sim_run_dir_correct}")
 
         print('Simulating correct design...')
-        verilator_sim_success = sim_with_verilator(self.sim_run_dir_correct, verilator_run_conf)
-        assert(verilator_sim_success==True)
+        if not sim_with_verilator(self.sim_run_dir_correct, verilator_run_conf):
+            raise RuntimeError(f"Verilator sim failed in {self.sim_run_dir_correct}")
 
         output_file = os.path.join(self.sim_run_dir_correct, "output-signals.txt")
         prefix = "correct-" + input_file.split('/')[-1].split('.')[0] + '-'
         output_data_file = os.path.join(self.data_dir, prefix + "output-signals.txt")
-        os.system(f'cp {output_file} {output_data_file}')
+        shutil.copyfile(output_file, output_data_file)
 
         self.correct_output_path = output_data_file
 
@@ -80,35 +82,28 @@ class Init_Input_Simulator():
         print('Compiling buggy design...')
         gen_basic_sim_env(self.sim_run_dir_buggy, [self.buggy_design_path] + self.include_files, self.testbench_path, input_file)
         
-        verilator_compile_success = comp_with_verilator(self.sim_run_dir_buggy, [], verilator_run_conf)
-        assert(verilator_compile_success==True)
+        if not comp_with_verilator(self.sim_run_dir_buggy, [], verilator_run_conf):
+            raise RuntimeError(f"Verilator compile failed in {self.sim_run_dir_buggy}")
 
         print('Simulating buggy design...')
-        verilator_sim_success = sim_with_verilator(self.sim_run_dir_buggy, verilator_run_conf)
-        assert(verilator_sim_success==True)
+        if not sim_with_verilator(self.sim_run_dir_buggy, verilator_run_conf):
+            raise RuntimeError(f"Verilator sim failed in {self.sim_run_dir_buggy}")
 
         output_file = os.path.join(self.sim_run_dir_buggy, "output-signals.txt")
         prefix = "buggy-" + input_file.split('/')[-1].split('.')[0] + '-'
         output_data_file = os.path.join(self.data_dir, prefix + "output-signals.txt")
-        os.system(f'cp {output_file} {output_data_file}')
+        shutil.copyfile(output_file, output_data_file)
 
         cov_log = os.path.join(self.sim_run_dir_buggy, "coverage.dat")
         prefix = "buggy-" + input_file.split('/')[-1].split('.')[0] + '-'
         cov_data_file = os.path.join(self.data_dir, prefix + "coverage")
-        os.system(f'cp {cov_log} {cov_data_file}')
-
-        cov_log = os.path.join(self.sim_run_dir_buggy, "coverage.dat")
-        prefix = "buggy-" + input_file.split('/')[-1].split('.')[0] + '-'
-        cov_data_file = os.path.join(self.data_dir, prefix + "coverage")
-        os.system(f'cp {cov_log} {cov_data_file}')
+        shutil.copyfile(cov_log, cov_data_file)
 
         vcd_log = os.path.join(self.sim_run_dir_buggy, "dump.vcd")
         prefix = "buggy-" + input_file.split('/')[-1].split('.')[0] + '-'
         vcd_data_file = os.path.join(self.data_dir, prefix + "vcd")
-        os.system(f'cp {vcd_log} {vcd_data_file}')
+        shutil.copyfile(vcd_log, vcd_data_file)
 
         self.buggy_output_path = output_data_file
         self.buggy_cov_path = cov_data_file
         self.buggy_vcd_path = vcd_data_file
-
-

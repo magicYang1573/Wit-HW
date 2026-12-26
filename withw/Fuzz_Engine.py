@@ -1,14 +1,15 @@
+from itertools import zip_longest
+import shutil
 import json
 import os
 import sys
 import random
-import copy
 import numpy as np
 
 sys.path.append('./simulator')
 from run_verilator import RunConf, comp_with_verilator, sim_with_verilator, gen_basic_sim_env
 from verilator_coverage import read_line_coverage
-from Seed import Seed
+from Seed import Seed, paper_coverage_distance
     
 
 class Fuzz_Engine():
@@ -29,12 +30,14 @@ class Fuzz_Engine():
         self.init_buggy_vcd_path = init_buggy_vcd_path
 
         self.tmp_data_dir = os.path.join(data_dir, self.case_name + '/tmp')
-        os.system(f'rm -rf {self.tmp_data_dir}')
+        if os.path.isdir(self.tmp_data_dir):
+            shutil.rmtree(self.tmp_data_dir)
         os.makedirs(self.tmp_data_dir, exist_ok=True)
 
         self.pass_seeds = []
         self.failed_seeds = []
-        self.failed_cnt = 0
+        self.retry_after = config.get('retry_after')
+        self.signal_probability = config.get('signal_probability')
         self.max_seed_corpus_size = config['max_corpus_size']
 
         ## parameter for mutation 
@@ -75,7 +78,7 @@ class Fuzz_Engine():
         reg_file = os.path.join(os.path.dirname(self.correct_design_path),'reg.list')
         self.reg_list = []
         if not os.path.isfile(reg_file):
-            if self.similarity_pattern in ['merge', 'dtw']:
+            if self.similarity_pattern in ['merge', 'dtw', 'paper']:
                 raise FileNotFoundError(f"The file '{reg_file}' does not exist and 'similarity_pattern' is set to '{self.similarity_pattern}'.")
             else:
                 return
@@ -106,19 +109,26 @@ class Fuzz_Engine():
     # and do mutation
     def generate_new_seed(self):
         if len(self.pass_seeds)==0:
-            selected_seed = copy.deepcopy(self.init_bug_trigger_seed)
+            # A single edited cycle may leave other failing cycles intact.
+            if self.retry_after and self.input_total_cnt >= self.retry_after:
+                fewest = min(s.mismatches for s in self.failed_seeds[1:])
+                pool = [s for s in self.failed_seeds[1:] if s.mismatches == fewest]
+                selected_seed = random.choice(pool).copy_for_mutation()
+            else:
+                selected_seed = self.init_bug_trigger_seed.copy_for_mutation()
         else:
             tmp = random.random()
             if tmp < self.choose_init_seed_rate:
-                selected_seed = copy.deepcopy(self.init_bug_trigger_seed)
+                selected_seed = self.init_bug_trigger_seed.copy_for_mutation()
             else:
                 fitnesses = [seed.fitness for seed in self.pass_seeds]
                 total_fitness = sum(fitnesses)
                 probabilities = [fitness / total_fitness for fitness in fitnesses]
                 selected_seed = random.choices(self.pass_seeds, weights=probabilities, k=1)[0]
-                selected_seed = copy.deepcopy(selected_seed)
+                selected_seed = selected_seed.copy_for_mutation()
 
-        mut_pos = selected_seed.mutate_with_pri(self.mutate_rate, self.mut_pos_pri)
+        mut_pos = selected_seed.mutate_with_pri(
+            self.mutate_rate, self.mut_pos_pri, self.signal_probability)
         return selected_seed, mut_pos
         
     
@@ -156,34 +166,25 @@ class Fuzz_Engine():
 
     #     return new_seeds
 
-    def cmp_output_same(self, output_file_1, output_file_2):
-        with open(output_file_1, 'r') as f:
-            lines_1 = f.readlines()
-        with open(output_file_2, 'r') as f:
-            lines_2 = f.readlines()
-
-        # assert(len(lines_1)==len(lines_2))
-        if len(lines_1)!=len(lines_2):
-            return False
-            
-        for i in range(0, len(lines_1)):
-            if lines_1[i].strip() != lines_2[i].strip():
-                return False
-        return True
-    
+    @staticmethod
+    def mismatch_count(correct, buggy):
+        with open(correct) as a, open(buggy) as b:
+            return sum(x != y for x, y in zip_longest(map(str.strip, a), map(str.strip, b)))
 
     def fuzz(self, iter_num):
         # initialize mutate pos pri
         cycle_len = len(self.init_bug_trigger_seed.value)/len(self.input_signals)
         self.mut_pos_pri = [1 for _ in range(int(cycle_len))]
 
-        for i in range(1, iter_num):
+        for i in range(1, iter_num + 1):
             # get new input files
             # mutate several positions in seed
             new_seed, mut_pos = self.generate_new_seed()
 
             new_seed = self.simulate_seed(new_seed)
             if new_seed.pass_flag:
+                # Fitness against the original failure is immutable for retained seeds.
+                new_seed.cal_fitness(self.init_bug_trigger_seed, self.similarity_pattern)
                 if self.diversity_pattern=='none':
                     self.pass_seeds.append(new_seed)
                 else:
@@ -222,38 +223,40 @@ class Fuzz_Engine():
 
         # simulate correct design
         gen_basic_sim_env(self.sim_run_dir_correct, [], '', input_file_path)
-        verilator_sim_success = sim_with_verilator(self.sim_run_dir_correct, verilator_run_conf)
+        if not sim_with_verilator(self.sim_run_dir_correct, verilator_run_conf):
+            raise RuntimeError(f"Verilator sim failed in {self.sim_run_dir_correct}")
         
         output_file = os.path.join(self.sim_run_dir_correct, "output-signals.txt")
         prefix = "correct-" + input_file_path.split('/')[-1].split('.')[0] + '-'
         correct_output_data_file = os.path.join(self.tmp_data_dir, prefix + "output-signals.txt")
-        os.system(f'cp {output_file} {correct_output_data_file}')
+        shutil.copyfile(output_file, correct_output_data_file)
 
         # simulate buggy design
         gen_basic_sim_env(self.sim_run_dir_buggy, [], '', input_file_path)
-        verilator_sim_success = sim_with_verilator(self.sim_run_dir_buggy, verilator_run_conf)
+        if not sim_with_verilator(self.sim_run_dir_buggy, verilator_run_conf):
+            raise RuntimeError(f"Verilator sim failed in {self.sim_run_dir_buggy}")
         
         output_file = os.path.join(self.sim_run_dir_buggy, "output-signals.txt")
         prefix = "buggy-" + input_file_path.split('/')[-1].split('.')[0] + '-'
         buggy_output_data_file = os.path.join(self.tmp_data_dir, prefix + "output-signals.txt")
-        os.system(f'cp {output_file} {buggy_output_data_file}')
+        shutil.copyfile(output_file, buggy_output_data_file)
 
         cov_log = os.path.join(self.sim_run_dir_buggy, "coverage.dat")
         prefix = "buggy-" + input_file_path.split('/')[-1].split('.')[0] + '-'
         buggy_cov_data_file = os.path.join(self.tmp_data_dir, prefix + "coverage")
-        os.system(f'cp {cov_log} {buggy_cov_data_file}')
+        shutil.copyfile(cov_log, buggy_cov_data_file)
 
         vcd_log = os.path.join(self.sim_run_dir_buggy, "dump.vcd")
         prefix = "buggy-" + input_file_path.split('/')[-1].split('.')[0] + '-'
         buggy_vcd_data_file = os.path.join(self.tmp_data_dir, prefix + "vcd")
-        os.system(f'cp {vcd_log} {buggy_vcd_data_file}')
+        shutil.copyfile(vcd_log, buggy_vcd_data_file)
 
         seed.map_cov_file_to_branch_hit(buggy_cov_data_file)
         seed.map_out_file_to_out_trace(correct_output_data_file, buggy_output_data_file)
         seed.map_vcd_file_to_state_trace(buggy_vcd_data_file, self.reg_list)
 
-        pass_flag = self.cmp_output_same(correct_output_data_file, buggy_output_data_file)
-        seed.set_pass_flag(pass_flag)
+        seed.mismatches = self.mismatch_count(correct_output_data_file, buggy_output_data_file)
+        seed.set_pass_flag(seed.mismatches == 0)
 
         return seed
 
@@ -287,10 +290,6 @@ class Fuzz_Engine():
         # print(self.mut_pos_pri)
 
     def update_seed(self):
-
-        for seed in self.pass_seeds:
-            seed.cal_fitness(self.init_bug_trigger_seed, self.similarity_pattern)
-        
         self.pass_seeds.sort(key=lambda s: s.fitness, reverse=True)
 
         seeds_to_keep = self.pass_seeds[:self.max_seed_corpus_size]
@@ -322,12 +321,16 @@ class Fuzz_Engine():
         log_file = os.path.join(self.data_dir, self.case_name + '/distance.txt')
         distance_list = []
         for seed in self.pass_seeds:
-            cov_distance = seed.cal_distance(self.init_bug_trigger_seed, 'cov')
+            if self.similarity_pattern == 'paper':
+                cov_distance = paper_coverage_distance(
+                    seed.branch_hit_total, self.init_bug_trigger_seed.branch_hit_total)
+            else:
+                cov_distance = seed.cal_distance(self.init_bug_trigger_seed, 'cov')
             if self.sequential_flag==True:
                 state_distance = seed.cal_distance(self.init_bug_trigger_seed, 'dtw')
             else:
                 state_distance = 0
-            sum_distance = seed.cal_distance(self.init_bug_trigger_seed, 'merge')
+            sum_distance = cov_distance + state_distance
             distance_list.append([cov_distance, state_distance, sum_distance])
         with open(log_file, 'w') as f:
             for distances in distance_list:

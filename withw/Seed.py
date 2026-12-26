@@ -2,8 +2,8 @@ import numpy as np
 import random
 import os
 import math
-from scipy.spatial.distance import euclidean
 from fastdtw import fastdtw
+from rates import positions
 
 # from rtlil_coverage import read_branch_coverage, read_state_trace
 from verilator_coverage import read_line_coverage
@@ -29,6 +29,12 @@ def dtw_distance(state_trace_1, state_trace_2):
         
     distance = math.sqrt(distance_sum) / len(state_trace_1)
     return distance
+
+def paper_coverage_distance(first, second):
+    # Normalize over all coverpoints, including points with two zero counts.
+    delta = np.subtract(first, second)
+    return np.linalg.norm(delta) / len(delta)
+
 
 def coverage_distance(branch_hit_1, branch_hit_2):
     branch_hit_1 = np.array(branch_hit_1)
@@ -101,9 +107,15 @@ class Seed():
         self.state_trace = []
         self.out_trace = []
     
+    def copy_for_mutation(self):
+        # Output, coverage and trace are replaced by the next simulation.
+        child = Seed(input_signals=self.input_signals, sequential_flag=self.sequential_flag)
+        child.value = self.value.copy()
+        return child
+
     # mutate according to cycle and with pos priority
-    def mutate_with_pri(self, mutate_rate, mut_pos_pri):
-        num_to_mutate = max(1, int(len(mut_pos_pri) * mutate_rate))
+    def mutate_with_pri(self, mutate_rate, mut_pos_pri, signal_probability=None):
+        num_to_mutate = positions(len(mut_pos_pri), mutate_rate)
         signals_num = int(len(self.value) / len(mut_pos_pri))
 
         # choose which cycle position to mutate
@@ -118,11 +130,12 @@ class Seed():
 
         # for each position, choose the mutate signal value
         for pos in selected_indices:
-            # mut_signal_num = random.randint(1, signals_num)
-            mut_signal_num = random.randint(1, 4)
-
-            cycle_indice = [pos*signals_num + i for i in range(0,signals_num)]
-            signal_indices = random.sample(cycle_indice, random.randint(1, signals_num))
+            cycle_indices = range(pos * signals_num, (pos + 1) * signals_num)
+            if signal_probability is None:
+                random.randint(1, 4)  # Keep the original RNG stream for legacy runs.
+                signal_indices = random.sample(cycle_indices, random.randint(1, signals_num))
+            else:
+                signal_indices = [i for i in cycle_indices if random.random() < signal_probability]
 
             for index in signal_indices:
                 signal_width = self.input_signals[index % len(self.input_signals)][1]
@@ -143,7 +156,9 @@ class Seed():
         self.out_trace = []
 
     def cal_fitness(self, init_bug_trigger_seed, similarity_pattern):
-        if similarity_pattern=='cov':
+        if similarity_pattern == 'paper':
+            self.fitness = 1 / (1 + self.cal_distance(init_bug_trigger_seed, 'paper'))
+        elif similarity_pattern=='cov':
             cov_dis = coverage_distance(self.branch_hit_total, init_bug_trigger_seed.branch_hit_total)
             self.fitness = 1 / (1+cov_dis)
         elif similarity_pattern=='dtw':
@@ -164,6 +179,10 @@ class Seed():
     
 
     def cal_distance(self, other_seed, similarity_pattern):
+        if similarity_pattern == 'paper':
+            coverage = paper_coverage_distance(self.branch_hit_total, other_seed.branch_hit_total)
+            state = dtw_distance(self.state_trace, other_seed.state_trace) if self.sequential_flag else 0
+            return coverage + state
         if similarity_pattern=='cov':
             cov_dis = coverage_distance(self.branch_hit_total, other_seed.branch_hit_total)
             return cov_dis
@@ -231,4 +250,3 @@ class Seed():
     
     def set_pass_flag(self, pass_flag):
         self.pass_flag = pass_flag
-    
